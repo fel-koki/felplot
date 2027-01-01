@@ -1,0 +1,19 @@
+[package]
+name = "felplot-rs"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "_felplot_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Python 3.10〜3.13 向け（Python 3.14 を使う場合は PyO3 を更新するか
+# 環境変数 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 を設定してください）
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+rayon = "1.10"
+png = "0.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

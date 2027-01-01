@@ -1,0 +1,167 @@
+name: Build Wheels
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build_wheels:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+            manylinux: auto
+            target: ""
+            smoke_test: true
+          - os: macos-latest
+            label: macos-arm64
+            manylinux: ""
+            target: ""
+            smoke_test: true
+          - os: macos-latest
+            label: macos-x86_64
+            manylinux: ""
+            target: x86_64-apple-darwin
+            smoke_test: false
+          - os: windows-latest
+            label: windows-x64
+            manylinux: ""
+            target: ""
+            smoke_test: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches pyproject.toml and Cargo.toml
+        if: matrix.label == 'linux-x86_64' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python -c "
+          import os, tomllib
+          tag = os.environ['GITHUB_REF_NAME'].lstrip('v')
+          with open('pyproject.toml', 'rb') as f:
+              py_ver = tomllib.load(f)['project']['version']
+          with open('rust/felplot_rs/Cargo.toml', 'rb') as f:
+              rs_ver = tomllib.load(f)['package']['version']
+          assert tag == py_ver == rs_ver, f'Version mismatch: tag={tag}, pyproject={py_ver}, Cargo={rs_ver}'
+          print(f'Version check OK: {tag}')
+          "
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          command: build
+          args: --release --out dist --find-interpreter
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+
+      - name: Smoke test wheel
+        if: matrix.smoke_test
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          WHL="$(python -c "import glob, os; files = sorted(glob.glob('dist/felplot-*.whl')); assert files, 'wheel not found'; print(os.path.abspath(files[0]))")"
+          test -f "$WHL"
+          echo "Testing wheel: $WHL"
+
+          python -m venv "$RUNNER_TEMP/smoke_venv"
+          if [ -f "$RUNNER_TEMP/smoke_venv/Scripts/python.exe" ]; then
+            VPY="$RUNNER_TEMP/smoke_venv/Scripts/python.exe"
+            VCLI="$RUNNER_TEMP/smoke_venv/Scripts/felplot.exe"
+          else
+            VPY="$RUNNER_TEMP/smoke_venv/bin/python"
+            VCLI="$RUNNER_TEMP/smoke_venv/bin/felplot"
+          fi
+
+          "$VPY" -c "
+          import sys, zipfile
+          whl = sys.argv[1]
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+          print('Wheel entries:', len(names))
+          assert any(n.endswith('felplot/templates/plot.typ') for n in names), f'plot.typ missing: {names}'
+          assert any(n.startswith('_felplot_rs') and n.endswith(('.so', '.pyd')) for n in names), f'_felplot_rs missing: {names}'
+          print('Archive layout OK')
+          " "$WHL"
+
+          "$VPY" -m pip install --no-deps "$WHL"
+
+          cd "$RUNNER_TEMP"
+          "$VPY" -c "
+          import _felplot_rs as rs
+          expected = {
+              'load_series_xy_affine',
+              'build_line_path_d_rs',
+              'render_binary_grid_png_rs',
+              'marching_squares_segments_rs',
+              'load_matrix_csv_rs',
+              'load_xyz_text_rs',
+              'load_binary_grid_rs',
+              'render_grid_png_rs',
+              'render_contourfill_png_rs',
+              'compute_contour_lines_rs',
+          }
+          actual = {n for n in dir(rs) if not n.startswith('_')}
+          missing = expected - actual
+          assert not missing, f'Missing Rust funcs: {missing}'
+          import felplot.data as d, felplot.raster as r, felplot.contour as c
+          assert d._rs is not None and r._rs is not None and c._rs is not None
+          print('Import & _rs binding OK:', sorted(actual))
+          "
+
+          "$VCLI" --help > /dev/null
+          "$VCLI" params font_weight | grep -q font_weight
+          FELPLOT_NO_RS=1 "$VPY" -c "
+          import felplot.data as d, felplot.raster as r, felplot.contour as c
+          assert d._rs is None and r._rs is None and c._rs is None
+          print('FELPLOT_NO_RS=1 OK')
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.label }}
+          path: dist/*.whl
+
+  release:
+    name: Publish GitHub Release
+    needs: build_wheels
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: release_dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh release_dist/*.whl
+          (cd release_dist && sha256sum *.whl > SHA256SUMS.txt)
+          cat release_dist/SHA256SUMS.txt
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_dist/*.whl release_dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" release_dist/*.whl release_dist/SHA256SUMS.txt \
+              --title "felplot $TAG" \
+              --generate-notes
+          fi
